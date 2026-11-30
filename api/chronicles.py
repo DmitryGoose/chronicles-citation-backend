@@ -1,9 +1,10 @@
 from datetime import datetime
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Security, UploadFile, status
 from sqlalchemy.orm import Session
 
-from api.dependencies import get_current_user_id
+from api.dependencies import get_current_user_id, session_cookie
+from api.session import get_session_user_id
 from api.schemas import ChronicleDraft, ChronicleFeedItem, ChronicleListItem, LikeRequest, PublishChronicleRequest
 from api.storage import ALLOWED_IMAGE_TYPES, ALLOWED_VIDEO_TYPES, media_url, upload_media
 from database.connection import get_db
@@ -13,6 +14,12 @@ from models.like import Like
 router = APIRouter(prefix="/api/chronicles", tags=["Летописные источники"])
 DEFAULT_IMAGE_URL = "/media/chronicle_default.jpg"
 DEFAULT_VIDEO_URL = "/media/chronicle_default.mp4"
+
+
+def get_optional_user_id(
+    session_id: str | None = Security(session_cookie),
+) -> int | None:
+    return get_session_user_id(session_id) if session_id else None
 
 
 def _published(db: Session):
@@ -36,16 +43,17 @@ def _list_item(item: Chronicle, current_user_id: int | None = None) -> Chronicle
     "",
     response_model=list[ChronicleListItem],
     summary="Получить список источников",
-    description="Публичный метод. Возвращает опубликованные источники с необязательной фильтрацией по году.",
+    description="Публичный метод. Возвращает опубликованные источники с фильтром по году и признаком владельца is_owner (0/1).",
 )
 def list_chronicles(
     start_year: int | None = Query(None, ge=1, le=2100),
     db: Session = Depends(get_db),
+    current_user_id: int | None = Depends(get_optional_user_id),
 ):
     query = _published(db)
     if start_year is not None:
         query = query.filter(Chronicle.start_year == start_year)
-    return [_list_item(item) for item in query.order_by(Chronicle.id).all()]
+    return [_list_item(item, current_user_id) for item in query.order_by(Chronicle.id).all()]
 
 
 @router.post(
@@ -156,6 +164,7 @@ def get_feed(
     chronicle_id: int | None = None,
     show_next: bool = Query(False, alias="next"),
     db: Session = Depends(get_db),
+    current_user_id: int | None = Depends(get_optional_user_id),
 ):
     items = _published(db).order_by(Chronicle.id).all()
     if not items:
@@ -168,10 +177,14 @@ def get_feed(
     if show_next:
         index = (index + 1) % len(items)
     item = items[index]
+    user_like = (
+        current_user_id is not None
+        and db.query(Like).filter_by(chronicle_id=item.id, user_id=current_user_id).first() is not None
+    )
     return ChronicleFeedItem(
-        **_list_item(item).model_dump(),
+        **_list_item(item, current_user_id).model_dump(),
         likes_count=db.query(Like).filter(Like.chronicle_id == item.id).count(),
-        is_liked=0,
+        is_liked=int(user_like),
     )
 
 
